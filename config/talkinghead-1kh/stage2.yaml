@@ -45,7 +45,7 @@ PREDICTOR:
   style_smooth_kernel: 5
   style_temporal_shuffle: True
   style_temporal_shuffle_max: 25
-  vqvae_pretrained_path: /mnt/fasttalk/logs/talkinghead/talkinghead-s1/model_50/model.pth.tar # /mnt/fasttalk/logs/talkinghead/talkinghead-s1/model_80_artalk_only/model.pth.tar #/mnt/fasttalk/checkpoints_expressive_model/model_s1.pth.tar #/mnt/fasttalk/logs/talkinghead/talkinghead-s1/model_200/model.pth.tar
+  vqvae_pretrained_path: /mnt/fasttalk/logs/talkinghead/talkinghead-s1/model_80_artalk_only/model.pth.tar #/mnt/fasttalk/checkpoints_expressive_model/model_s1.pth.tar #/mnt/fasttalk/logs/talkinghead/talkinghead-s1/model_200/model.pth.tar
   wav2vec2model_path: utter-project/mHuBERT-147 # facebook/wav2vec2-large-xlsr-53  
   teacher_forcing: True
   num_layers: 4 # 6
@@ -77,7 +77,7 @@ TRAIN:
   print_freq: 10
   save_freq: 1
   save_path:
-  weight: /mnt/fasttalk/logs/talkinghead/talkinghead-s2/model_240_artalk_only/model.pth.tar # "/mnt/fasttalk/logs/talkinghead/talkinghead-s2/model_155_finetune_artalk_tracker/model.pth.tar" # /mnt/fasttalk/checkpoints_expressive_model/model_s2.pth.tar # /mnt/fasttalk/logs/talkinghead/talkinghead-s2/model_40_joint_data_styled/model.pth.tar #/mnt/fasttalk/checkpoints_styled_300ep/model_s2_340.pth.tar
+  weight:  /mnt/fasttalk/logs/talkinghead/talkinghead-s2/model_240_artalk_only/model.pth.tar # "/mnt/fasttalk/logs/talkinghead/talkinghead-s2/model_155_finetune_artalk_tracker/model.pth.tar" # /mnt/fasttalk/checkpoints_expressive_model/model_s2.pth.tar # /mnt/fasttalk/logs/talkinghead/talkinghead-s2/model_40_joint_data_styled/model.pth.tar #/mnt/fasttalk/checkpoints_styled_300ep/model_s2_340.pth.tar
   resume:
   evaluate: True  # evaluate on validation set, extra gpu memory needed and small batch_size_val is recommend
   eval_freq: 5
@@ -86,7 +86,7 @@ TRAIN:
   l2sp_exclude: []
   kd_weight: 0.0
   blendshape_delta_weight: 1.0e-1
-  trainable_modules: [] #"style_frame_encoder", "style_proj", "style_audio_attn", "style_audio_gate", "transformer_decoder.layers.2", "transformer_decoder.layers.3"
+  trainable_modules: [] #["style_frame_encoder", "style_proj", "style_audio_attn", "style_audio_gate", "transformer_decoder.layers.2", "transformer_decoder.layers.3"] #
   style_audio_causal: True
   style_smooth_train: False
   finetune_expr_mlp: False # small MLP head for output distribution matching
