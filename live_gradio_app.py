@@ -22,8 +22,6 @@ import numpy as np
 import torch
 import yaml
 from pytorch3d.transforms import matrix_to_euler_angles
-from transformers import Wav2Vec2FeatureExtractor
-
 from base.baseTrainer import load_state_dict
 from flame_model.FLAME import FLAMEModel
 from models import get_model
@@ -66,14 +64,8 @@ def flat_yaml(path: str) -> SimpleNamespace:
     )
 
 
-def safe_audio_window(window: np.ndarray, min_samples: int) -> np.ndarray:
-    """Pad audio to a minimum length for model stability."""
-    if len(window) >= min_samples:
-        return window
-    return np.pad(window, (0, min_samples - len(window)))
-
-
 def split_blendshape_vector(vec: np.ndarray) -> Dict[str, np.ndarray]:
+    vec = np.asarray(vec).reshape(-1)
     return {
         "expr": vec[:50],
         "gpose": vec[50:53],
@@ -149,8 +141,8 @@ class FastTalkModelWrapper:
         self.loaded = False
         self.context_window = 50  # frames
         self.hop_length = HOP_LENGTH
-        self.context_samples = self.context_window * self.hop_length
         self.style_cache: Dict[str, torch.Tensor] = {}
+        self.online_state = None
 
     def load(self) -> None:
         if self.loaded:
@@ -159,8 +151,6 @@ class FastTalkModelWrapper:
         self.cfg = flat_yaml(self.cfg_path)
         self.context_window = getattr(self.cfg, "interactive_window", self.context_window)
         self.hop_length = getattr(self.cfg, "hop_length", self.hop_length)
-        self.context_samples = self.context_window * self.hop_length
-        self.feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(self.cfg.wav2vec2model_path)
 
         self.model = get_model(self.cfg).to(self.device)
         ckpt = torch.load(self.cfg.model_path, map_location="cpu")
@@ -180,36 +170,29 @@ class FastTalkModelWrapper:
         self.style_cache[style_name] = style
         return style
 
-    def predict_last_frame(
-        self,
-        audio_buffer: np.ndarray,
-        target_style: Optional[torch.Tensor] = None,
-    ) -> Dict[str, np.ndarray]:
+    def reset_stream_state(self, target_style: Optional[torch.Tensor]) -> None:
+        """Initialize/reset cached state for online streaming."""
         if not self.loaded:
             self.load()
+        self.online_state = self.model.init_online_state(target_style)
 
-        # Only keep the most recent context window worth of samples
-        if len(audio_buffer) > self.context_samples:
-            audio_buffer = audio_buffer[-self.context_samples :]
+    def predict_stream_step(
+        self,
+        audio_chunk: np.ndarray,
+        target_style: Optional[torch.Tensor],
+    ) -> Dict[str, np.ndarray]:
+        """One-step streaming prediction using cached model state."""
+        if not self.loaded:
+            self.load()
+        if self.online_state is None:
+            self.reset_stream_state(target_style)
 
-        # Ensure minimum length so frame_num >= 1 inside model
-        min_samples = self.hop_length * 2
-        padded_window = safe_audio_window(audio_buffer, min_samples)
-
-        inputs = self.feature_extractor(
-            padded_window,
-            sampling_rate=SAMPLE_RATE,
-            return_tensors="pt",
+        pred_vec, self.online_state = self.model.online_predict(
+            audio_chunk,
+            state=self.online_state,
+            target_style=target_style,
         )
-        feats = inputs.input_values.to(self.device)
-
-        with torch.no_grad():
-            with torch.cuda.amp.autocast(enabled=self.device.type == "cuda"):
-                pred = self.model.predict_no_quantizer(feats, target_style=target_style).squeeze(0)
-        if pred.shape[0] == 0:
-            raise RuntimeError("Model returned zero frames for the provided audio window.")
-        last_frame = pred[-1].detach().cpu().numpy()
-        return split_blendshape_vector(last_frame)
+        return split_blendshape_vector(pred_vec)
 
 
 class OfflineAudioStreamer:
@@ -333,13 +316,11 @@ def simulate_stream_from_wav(
 ) -> Iterable[Dict]:
     style_tensor = model_bundle.load_style(style_name)
     streamer = OfflineAudioStreamer(wav_path)
-    audio_buffer = np.zeros(0, dtype=np.float32)
+    model_bundle.reset_stream_state(style_tensor)
 
     for step in streamer.frames():
         t0 = time.time()
-        # Accumulate audio into a rolling buffer to preserve context
-        audio_buffer = np.concatenate([audio_buffer, step["audio_window"]]).astype(np.float32)
-        bs = model_bundle.predict_last_frame(audio_buffer, target_style=style_tensor)
+        bs = model_bundle.predict_stream_step(step["audio_window"], target_style=style_tensor)
         latency_ms = (time.time() - t0) * 1000
 
         if smoother is not None:
@@ -373,63 +354,74 @@ def run_simulated_stream(
     """
     global model_bundle, smoother
 
-    try:
-        local_wav = copy_audio_local(wav_path)
-    except FileNotFoundError:
-        yield None, f"File not found: {wav_path}", None
-        return
-    except Exception as e:
-        yield None, f"Failed to prepare audio: {e}", None
-        return
+    local_wav = copy_audio_local(wav_path)
 
     # Reset smoother (disabled) and load real model
     model_bundle.load()
 
-    frame_dir = tempfile.mkdtemp(prefix="fasttalk_frames_")
+    frames_in_memory = []
     last_frame: Optional[np.ndarray] = None
+    frame_dir: Optional[str] = None
     frame_count = 0
+    total_latency_ms = 0.0
+    last_timestamp = 0.0
     out_video_path = os.path.join(LIVE_OUT_DIR, f"live_{int(time.time())}.mp4")
 
-    try:
-        for step in simulate_stream_from_wav(local_wav, model_bundle, smoother=smoother):
-            frame_img = render_blendshapes(step["blendshapes"])
-            frame_path = os.path.join(frame_dir, f"{step['frame_idx']:06d}.png")
-            save_frame_png(frame_img, frame_path)
-            last_frame = frame_img
-            frame_count += 1
+    for step in simulate_stream_from_wav(local_wav, model_bundle, smoother=smoother):
+        frame_img = render_blendshapes(step["blendshapes"])
+        last_frame = frame_img
+        frame_count += 1
+        frames_in_memory.append(frame_img)
+        total_latency_ms += step["latency_ms"]
+        last_timestamp = step["timestamp"]
 
-            status = (
-                f"Frame {step['frame_idx']} | t={step['timestamp']:.3f}s "
-                f"| latency={step['latency_ms']:.1f}ms "
-                f"| saving to {frame_path}"
-            )
-            # Yield current frame and status; video is not ready yet
-            yield frame_img, status, None
+        status = (
+            f"Frame {step['frame_idx']} | t={step['timestamp']:.3f}s "
+            f"| latency={step['latency_ms']:.1f}ms "
+            f"| total inference={total_latency_ms/1000:.2f}s "
+            f"| buffering frame"
+        )
+        # Yield current frame and status; video is not ready yet
+        yield frame_img, status, None
 
-        if frame_count == 0:
-            yield None, "No frames were produced.", None
-            return
+    if frame_count == 0:
+        yield None, "No frames were produced.", None
+        return
 
-        try:
-            video_path = build_video_from_frames(
-                frames_dir=frame_dir,
-                audio_path=local_wav,
-                fps=TARGET_FPS,
-                output_path=out_video_path,
-            )
-            status = (
-                f"Rendered {frame_count} frames at {TARGET_FPS:.1f} fps | "
-                f"saved video: {video_path}"
-            )
-            yield last_frame, status, video_path
-        except Exception as exc:
-            yield last_frame, f"Rendering failed: {exc}", None
-    finally:
+    audio_duration_sec = (
+        last_timestamp if last_timestamp > 0 else frame_count * HOP_LENGTH / SAMPLE_RATE
+    )
+    rtx = (
+        (total_latency_ms / 1000.0) / audio_duration_sec
+        if audio_duration_sec > 0
+        else 0.0
+    )
+
+    frame_dir = tempfile.mkdtemp(prefix="fasttalk_frames_")
+    for idx, img in enumerate(frames_in_memory):
+        frame_path = os.path.join(frame_dir, f"{idx:06d}.png")
+        save_frame_png(img, frame_path)
+
+    video_path = build_video_from_frames(
+        frames_dir=frame_dir,
+        audio_path=local_wav,
+        fps=TARGET_FPS,
+        output_path=out_video_path,
+    )
+    status = (
+        f"Rendered {frame_count} frames at {TARGET_FPS:.1f} fps | "
+        f"total inference={total_latency_ms/1000:.2f}s | "
+        f"rtx={rtx:.2f}x | "
+        f"saved video: {video_path}"
+    )
+    yield last_frame, status, video_path
+
+    if frame_dir is not None:
         shutil.rmtree(frame_dir, ignore_errors=True)
-        try:
-            os.remove(local_wav)
-        except OSError:
-            pass
+    try:
+        os.remove(local_wav)
+    except OSError:
+        pass
 
 
 # ═══════════════════════════════════════════════════════════════════════════
