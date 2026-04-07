@@ -311,7 +311,6 @@ class CodeTalker(BaseModel):
         # wav2vec 2.0 weights initialization
         #self.audio_encoder.feature_extractor._freeze_parameters()   
         
-
         self.audio_feature_map = nn.Linear(768, args.feature_dim)
 
         # motion encoder
@@ -629,8 +628,6 @@ class CodeTalker(BaseModel):
         blendshapes_out  = self.autoencoder.decode(feat_out)
 
         return blendshapes_out
-
-
 
 
 def print_gpu_memory(tag=""):

@@ -155,3 +155,9 @@ dmypy.json
 .pyre/
 takvidBench-gender/
 takvidBench-languages/
+
+# logs
+logs/
+wandb/
+**/wandb/
+**/logs/
