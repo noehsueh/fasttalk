@@ -52,9 +52,25 @@ def render_mp4(npz_path, wav_path, fps=25):
     d    = np.load(npz_path)
     expr, gpose, jaw, eyelids = (torch.tensor(d[k], dtype=torch.float32, device=device)
                                  for k in ("expr", "gpose", "jaw", "eyelids"))
-    verts = verts_from_bs(expr, gpose, jaw, eyelids)
-    cam   = torch.tensor([5, 0, 0], dtype=torch.float32, device=device).expand(expr.size(0), -1)
-    frames = renderer(verts, cam)["rendered_img"]
+    # compute gpose mean to normalize head pose
+    gpose_mean = gpose.mean(0, keepdim=True)
+    gpose = gpose - gpose_mean
+    frames = []
+    chunk = 32
+    cam_vec = torch.tensor([5, 0, 0], dtype=torch.float32, device=device)
+    with torch.no_grad():
+        for start in range(0, expr.size(0), chunk):
+            end = start + chunk
+            expr_b = expr[start:end].to(device)
+            gpose_b = gpose[start:end].to(device)
+            # fix pose 
+            gpose_b[:, 1:] = 0
+            jaw_b = jaw[start:end].to(device)
+            eyelids_b = eyelids[start:end].to(device)
+            verts = verts_from_bs(expr_b, gpose_b, jaw_b, eyelids_b)
+            cam = cam_vec.expand(expr_b.size(0), -1)
+            frames.append(renderer(verts, cam)["rendered_img"].cpu())
+    frames = torch.cat(frames, dim=0)
 
     fig, ax = plt.subplots(figsize=(5,5))
     def upd(i):
