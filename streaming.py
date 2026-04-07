@@ -242,7 +242,10 @@ class BlendshapeModel:
 
         self.past_blendshapes = torch.zeros(1,1,1024).to(self.device)
         self.memory = None
-        self.max_blendshape_len = 100 # keep inference fast; truncates at ~4s of context
+        self.chunk_size = 100   # frames per chunk (~4s at 25fps)
+        self.overlap = 16       # frames carried across chunk boundaries
+        self.frame_index = 0    # counts predict() calls since last reset()
+        self._frames_in_chunk = 0  # frames since last chunk reset
 
     def _compute_style_vector(self):
         feat_q_gt, _, encoded = self.model.autoencoder.get_quant(self.style_t, torch.ones_like(self.style_t[...,0], dtype=torch.bool))
@@ -253,17 +256,12 @@ class BlendshapeModel:
         style_vec   = F.normalize(style_vec, dim=-1)   #[B, 1024]
         self.style_vector = style_vec
     
-    def _remove_past_context(self):
-        # por cada embedding tengo 2 frames de memoria/audio
-        # when tgt_mask size exceeds max len, remove past context 100 frames
-        frames_to_remove = 100
-        memory_frames_to_remove = frames_to_remove * 2
-        if self.past_blendshapes.size(1) > self.max_blendshape_len:
-            # print(f"[BlendshapeModel] Removing past context")
-            # print(f'Before removing shapes size: {self.past_blendshapes.size()}, memory size: {self.memory.size()}')
-            self.past_blendshapes = self.past_blendshapes[:, frames_to_remove:, :].detach()
-            self.memory = self.memory[:, memory_frames_to_remove:, :].detach()
-            # print(f'After removing shapes size: {self.past_blendshapes.size()}, memory size: {self.memory.size()}')
+    def _maybe_reset_chunk(self):
+        """Reset state at chunk boundaries, keeping overlap frames for continuity."""
+        if self._frames_in_chunk > 0 and self._frames_in_chunk % self.chunk_size == 0:
+            self.past_blendshapes = self.past_blendshapes[:, -self.overlap:, :].detach()
+            self.memory = self.memory[:, -self.overlap * 2:, :].detach()
+            self._frames_in_chunk = self.overlap
 
     @torch.no_grad()
     def predict(self, features: torch.Tensor, debug: bool = False) -> torch.Tensor:
@@ -271,15 +269,15 @@ class BlendshapeModel:
         if features.shape[1] != 2:
              print(f"[Warning] Predicted expected 2 frames, got {features.shape[1]}")
              
-        hidden_state = self.model.audio_feature_map(features) 
+        hidden_state = self.model.audio_feature_map(features)
+
+        self._maybe_reset_chunk()
 
         # add current audio frame to memory
         is_first_frame = self.memory is None
         self.memory = torch.cat(
             [self.memory, hidden_state], dim=1
         ) if self.memory is not None else hidden_state
-
-        self._remove_past_context()
         
         # pos encode blendshapes_input 
         blendshapes_input = self.model.pos_enc(self.past_blendshapes) # [1, T, 1024]
@@ -327,6 +325,8 @@ class BlendshapeModel:
         self.past_blendshapes = torch.cat(
             [self.past_blendshapes, blendshape_emb], dim=1
         ).detach()
+        self.frame_index += 1
+        self._frames_in_chunk += 1
         if debug:
             return blendshapes, feat_out
         return blendshapes
@@ -334,6 +334,8 @@ class BlendshapeModel:
     def reset(self):
         self.past_blendshapes = torch.zeros(1,1,1024).to(self.device)
         self.memory = None
+        self.frame_index = 0
+        self._frames_in_chunk = 0
 
 
 # ════════════════════════════════════════════════════════════════
