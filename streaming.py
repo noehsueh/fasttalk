@@ -608,7 +608,7 @@ def build_video_from_frames(
         "-c:v",
         "libx264",
         "-preset",
-        "medium",
+        "ultrafast",
         "-crf",
         "23",
         "-pix_fmt",
@@ -769,7 +769,10 @@ def main_gradio():
                         break
                     continue
 
-            # Frames already on disk — only ffmpeg left (fast)
+            # Yield last frame immediately so the stream doesn't freeze
+            yield last_frame, None, gr.skip()
+
+            # Build video in the main thread after streaming is done
             final_video = None
             if frame_count > 0:
                 try:
