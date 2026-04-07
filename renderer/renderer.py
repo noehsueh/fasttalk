@@ -47,7 +47,7 @@ def keep_vertices_and_update_faces(faces, vertices_to_keep):
     return updated_faces
 
 class Renderer(nn.Module):
-    def __init__(self, render_full_head=False, obj_filename='flame_model/assets/head_template_mesh_with_eye.obj'):
+    def __init__(self, render_full_head=False, render_lip_mesh=False, obj_filename='flame_model/assets/head_template_mesh_with_eye.obj'):
         super(Renderer, self).__init__()
         self.image_size = 512
 
@@ -58,6 +58,7 @@ class Renderer(nn.Module):
 
 
         self.render_full_head = render_full_head
+        self.render_lip_mesh = render_lip_mesh
 
         # shape colors, for rendering shape overlay
         colors = torch.tensor([12, 156, 91])[None, None, :].repeat(1, faces.max()+1, 1).float()/255.
@@ -67,8 +68,14 @@ class Renderer(nn.Module):
             open('flame_model/assets/FLAME_masks.pkl', 'rb'),
             encoding='latin1')
         self.flame_masks = flame_masks
+        if render_lip_mesh:
+            mask = torch.as_tensor(flame_masks['lips'], dtype=torch.long)
+            mask = torch.unique(mask, sorted=True)
+            self.final_mask = mask.tolist()
+            faces = keep_vertices_and_update_faces(faces[0], self.final_mask).unsqueeze(0)
+            colors = colors[:, self.final_mask, :]
 
-        if not render_full_head:
+        elif not render_full_head:
             self.final_mask = flame_masks['face'].tolist()
 
             # keep only faces that include vertices in face_mask
