@@ -35,6 +35,28 @@ from models.utils import enc_dec_mask
 from flame_model.FLAME import FLAMEModel
 from renderer.renderer import Renderer
 
+# ════════════════════════════════════════════════════════════════
+# Streaming constants (from design spec)
+# ════════════════════════════════════════════════════════════════
+SAMPLE_RATE = 16000
+SAMPLES_PER_FRAME = 640          # 16kHz / 25fps
+FPS = 25
+
+# Sliding window Wav2Vec2
+CONTEXT_MS = 2000                # past audio context (>= DECODER_WINDOW * 40ms)
+CHUNK_MS_STEADY = 400            # new audio per chunk in steady state
+LOOKAHEAD_MS_STEADY = 400        # future audio for Wav2Vec2 features
+
+# AR decoder
+DECODER_WINDOW = 50              # sliding context window (frames)
+AE_DECODE_WINDOW = 8             # autoencoder decode context
+
+# First-packet ramp-up schedule: (chunk_ms, lookahead_ms, frames)
+RAMP_SCHEDULE = [
+    (40,  200, 1),    # chunk 0: ~320ms first-packet latency
+    (200, 300, 5),    # chunk 1
+]
+# After ramp-up: CHUNK_MS_STEADY / LOOKAHEAD_MS_STEADY / 10 frames
 
 # ════════════════════════════════════════════════════════════════
 # Configuration / Global Setup
