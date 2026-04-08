@@ -1029,7 +1029,7 @@ def main_gradio():
         return new_state, gr.update(visible=True, interactive=True)
 
 
-    def run_file_stream(audio_path, style_name):
+    def run_file_stream(audio_path, style_name, realtime_pacing=True):
         if not audio_path or style_name is None:
             yield None, None, None
             return
@@ -1058,6 +1058,8 @@ def main_gradio():
         last_frame = None
         frame_dir = tempfile.mkdtemp(prefix="fasttalk_stream_frames_")
         frame_count = 0
+        frame_interval = 1.0 / FPS  # 0.04s = 40ms
+        last_yield_time = time.time()
 
         try:
             pipeline.start_non_blocking()
@@ -1073,6 +1075,13 @@ def main_gradio():
                     # Save frame to disk incrementally so the end is fast
                     save_frame_png(img, os.path.join(frame_dir, f"{frame_count:06d}.png"))
                     frame_count += 1
+                    # Real-time pacing: wait to match 25fps playback
+                    if realtime_pacing:
+                        now = time.time()
+                        elapsed = now - last_yield_time
+                        if elapsed < frame_interval:
+                            time.sleep(frame_interval - elapsed)
+                        last_yield_time = time.time()
                     yield img, None, gr.skip()
                 except queue.Empty:
                     if not any(t.is_alive() for t in pipeline.threads):
@@ -1174,6 +1183,10 @@ def main_gradio():
                             label="Input Audio",
                         )
                         style_dd_file = gr.Dropdown(choices=styles, value=styles[0] if styles else None, label="Style")
+                        realtime_check = gr.Checkbox(
+                            label="Real-time pacing", value=True,
+                            info="Match playback to 25fps (uncheck for max speed)"
+                        )
                         btn = gr.Button("Stream File")
 
                     with gr.Column():
@@ -1188,7 +1201,7 @@ def main_gradio():
 
                 btn.click(
                     run_file_stream,
-                    inputs=[audio_file, style_dd_file],
+                    inputs=[audio_file, style_dd_file, realtime_check],
                     outputs=[out_image_file, out_video_file, audio_playback],
                 )
 
