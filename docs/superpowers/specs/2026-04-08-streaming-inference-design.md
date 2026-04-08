@@ -72,6 +72,8 @@ Use a **sliding context window** of the last 50 blendshape frames (matching the 
    - `memory_mask`: `enc_dec_mask` reindexed to window-relative positions (frame `i` in the 50-frame window attends to audio features at relative positions `[2i, 2i+1]` within the extracted window features, not absolute positions)
    - `style`: precomputed `style_vec`
 5. Take last frame output -> `feat_map` -> `autoencoder.decode` -> 1 blendshape `[58]`
+   - **First frame special case** (`absolute_frame == 0`): the autoencoder's decoder transformer cannot produce meaningful output from a single frame. Duplicate `feat_out` via `torch.cat([feat_out, feat_out], dim=1)`, decode, then take only `[:,0]`. This matches the existing `predict_no_quantizer` behavior.
+   - Subsequent frames: `autoencoder.decode(feat_out)` on the full sliding window, take last frame.
 6. Append to blendshape history, advance
 
 **Why sliding window, not KV caching:**
