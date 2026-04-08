@@ -265,6 +265,7 @@ class BlendshapeModel:
         self.past_blendshapes = torch.zeros(1,1,1024).to(self.device)
         self.memory = None
         self.max_blendshape_len = 100 # keep inference fast; truncates at ~4s of context
+        self.absolute_frame = 0
 
     def _compute_style_vector(self):
         feat_q_gt, _, encoded = self.model.autoencoder.get_quant(self.style_t, torch.ones_like(self.style_t[...,0], dtype=torch.bool))
@@ -275,7 +276,7 @@ class BlendshapeModel:
         style_vec   = F.normalize(style_vec, dim=-1)   #[B, 1024]
         self.style_vector = style_vec
     
-    def _remove_past_context(self):
+    def _remove_past_context_legacy(self):
         # por cada embedding tengo 2 frames de memoria/audio
         # when tgt_mask size exceeds max len, remove past context 100 frames
         frames_to_remove = 100
@@ -288,7 +289,7 @@ class BlendshapeModel:
             # print(f'After removing shapes size: {self.past_blendshapes.size()}, memory size: {self.memory.size()}')
 
     @torch.no_grad()
-    def predict(self, features: torch.Tensor, debug: bool = False) -> torch.Tensor:
+    def predict_legacy(self, features: torch.Tensor, debug: bool = False) -> torch.Tensor:
         # assert features is [..., 2,...]
         if features.shape[1] != 2:
              print(f"[Warning] Predicted expected 2 frames, got {features.shape[1]}")
@@ -301,7 +302,7 @@ class BlendshapeModel:
             [self.memory, hidden_state], dim=1
         ) if self.memory is not None else hidden_state
 
-        self._remove_past_context()
+        self._remove_past_context_legacy()
         
         # pos encode blendshapes_input 
         blendshapes_input = self.model.pos_enc(self.past_blendshapes) # [1, T, 1024]
@@ -353,9 +354,78 @@ class BlendshapeModel:
             return blendshapes, feat_out
         return blendshapes
 
+    @torch.no_grad()
+    def predict_with_memory(self, memory: torch.Tensor) -> torch.Tensor:
+        """
+        Predict the next blendshape frame given a pre-aligned audio memory window.
+
+        Args:
+            memory: [1, S, feature_dim] audio features aligned so that
+                    enc_dec_mask(T, S) correctly maps tgt frame i to
+                    memory positions [2i, 2i+1].
+                    S should be 2 * len(past_blendshapes).
+
+        Returns:
+            blendshapes: [1, 58] tensor — the predicted blendshape for this frame.
+        """
+        is_first_frame = (self.absolute_frame == 0)
+
+        # Truncate tgt to decoder window
+        tgt = self.past_blendshapes[:, -DECODER_WINDOW:, :]
+
+        # Positional encoding
+        blendshapes_input = self.model.pos_enc(tgt)
+
+        # Build masks
+        T = blendshapes_input.size(1)
+        S = memory.size(1)
+        tgt_mask = (
+            self.model.biased_mask[:, :T, :T]
+            .clone().detach().to(self.device).squeeze(0)
+        )
+        memory_mask = enc_dec_mask(self.device, self.model.dataset, T, S)
+
+        # AR decode
+        feat_out = self.model.transformer_decoder(
+            tgt=blendshapes_input,
+            memory=memory,
+            tgt_mask=tgt_mask,
+            memory_mask=memory_mask,
+            style=self.style_vector,
+        )
+
+        feat_out = self.model.feat_map(feat_out)
+
+        # Autoencoder decode — first frame special case
+        if is_first_frame:
+            bs_out = self.model.autoencoder.decode(
+                torch.cat([feat_out, feat_out], dim=1)
+            )
+            bs_out = bs_out[:, 0].unsqueeze(1)
+        else:
+            feat_window = feat_out[:, -AE_DECODE_WINDOW:, :]
+            bs_out = self.model.autoencoder.decode(feat_window)
+
+        blendshapes = bs_out[:, -1, :]  # [1, 58]
+
+        # Update AR state
+        blendshape_emb = self.model.blendshapes_map(blendshapes).unsqueeze(1)
+        self.past_blendshapes = torch.cat(
+            [self.past_blendshapes, blendshape_emb], dim=1
+        ).detach()
+
+        # Cap history to avoid unbounded growth
+        max_history = DECODER_WINDOW + 10
+        if self.past_blendshapes.size(1) > max_history:
+            self.past_blendshapes = self.past_blendshapes[:, -DECODER_WINDOW:, :]
+
+        self.absolute_frame += 1
+        return blendshapes
+
     def reset(self):
         self.past_blendshapes = torch.zeros(1,1,1024).to(self.device)
         self.memory = None
+        self.absolute_frame = 0
 
 
 # ════════════════════════════════════════════════════════════════
@@ -552,7 +622,7 @@ class StreamingPipeline:
                 if features is None:
                     self.renderer.output_queue.put(None)
                     break
-                blendshapes = self.blendshape_model.predict(features)
+                blendshapes = self.blendshape_model.predict_legacy(features)
                 self.renderer.render(blendshapes)
         except Exception as e:
             print(f"[InferenceRender] Error: {e}")
