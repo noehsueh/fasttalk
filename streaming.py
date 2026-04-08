@@ -242,6 +242,28 @@ class FeatureGenerator:
         features = self.audio_encoder(**inputs).last_hidden_state
         return features
 
+    @torch.no_grad()
+    def generate_windowed(self, audio: np.ndarray, model_audio_feature_map: torch.nn.Module) -> Optional[torch.Tensor]:
+        """
+        Run Wav2Vec2 on audio window, then project through model's audio_feature_map.
+
+        Args:
+            audio: numpy array of audio samples (16kHz)
+            model_audio_feature_map: the model's nn.Linear(768, 1024) projection
+
+        Returns:
+            features: [1, T_audio, feature_dim] projected audio features,
+                      or None if audio is empty
+        """
+        if len(audio) == 0:
+            return None
+
+        inputs = self.feature_extractor(audio, sampling_rate=16000, return_tensors="pt")
+        inputs = {k: v.to(self.device) for k, v in inputs.items()}
+        hidden_states = self.audio_encoder(**inputs).last_hidden_state  # [1, T, 768]
+        features = model_audio_feature_map(hidden_states)  # [1, T, 1024]
+        return features
+
 
 # ════════════════════════════════════════════════════════════════
 # BlendshapeModel
@@ -524,9 +546,9 @@ class StreamingPipeline:
         self.threads = []
         self.stop_event = threading.Event()
 
-    def _producer_thread(self):
+    def _producer_thread_legacy(self):
         """
-        Producer thread with lookahead-based feature extraction.
+        Legacy producer thread with lookahead-based feature extraction.
 
         Uses AudioBuffer with a sliding window so memory stays bounded during
         long streams.  When old audio is trimmed from the front of the buffer,
@@ -613,8 +635,186 @@ class StreamingPipeline:
             traceback.print_exc()
             self.feature_queue.put(None)
 
-    def _inference_render_thread(self):
-        """Fused inference + render: eliminates one queue hop and thread switch."""
+    def _producer_thread(self):
+        """
+        Producer thread with sliding-window Wav2Vec2 and chunk-stride scheduling.
+
+        Sends pre-aligned memory tensors [1, S, feature_dim] to the feature queue.
+        Each memory tensor is sliced so that enc_dec_mask(T_decoder, S) maps correctly.
+        """
+        print("[Producer] Starting with sliding-window Wav2Vec2...")
+
+        sr = SAMPLE_RATE
+        samples_per_frame = SAMPLES_PER_FRAME
+
+        # State
+        total_audio_samples = 0
+        frames_produced = 0
+        chunk_index = 0
+
+        try:
+            self.audio_source.start()
+
+            while not self.stop_event.is_set():
+                chunk = self.audio_source.get_chunk()
+
+                if chunk is None:
+                    # End of stream — flush remaining frames
+                    print("[Producer] Audio exhausted, flushing...")
+                    self._flush_remaining(frames_produced, total_audio_samples)
+                    self.feature_queue.put(None)
+                    break
+
+                self.audio_buffer.add_chunk(chunk)
+                total_audio_samples += len(chunk)
+
+                # Determine chunk parameters based on ramp-up schedule
+                if chunk_index < len(RAMP_SCHEDULE):
+                    chunk_ms, lookahead_ms, n_frames = RAMP_SCHEDULE[chunk_index]
+                else:
+                    chunk_ms, lookahead_ms, n_frames = CHUNK_MS_STEADY, LOOKAHEAD_MS_STEADY, 10
+
+                chunk_samples = int(sr * chunk_ms / 1000)
+                lookahead_samples = int(sr * lookahead_ms / 1000)
+                needed_samples = frames_produced * samples_per_frame + chunk_samples + lookahead_samples
+
+                # Not enough audio yet for this chunk + lookahead
+                if total_audio_samples < needed_samples:
+                    continue
+
+                # We have enough audio — process this chunk
+                audio = self.audio_buffer.get_audio()
+                buffer_len = len(audio)
+
+                # Compute the absolute sample range this chunk covers
+                chunk_start_sample = frames_produced * samples_per_frame
+                chunk_end_sample = chunk_start_sample + n_frames * samples_per_frame
+
+                # Build the Wav2Vec2 window: [context | chunk | lookahead]
+                context_samples = int(sr * CONTEXT_MS / 1000)
+                window_start_sample = max(0, chunk_start_sample - context_samples)
+                window_end_sample = chunk_end_sample + lookahead_samples
+
+                # Map to buffer-relative positions
+                # The buffer holds the most recent `buffer_len` samples
+                # total_audio_samples is the total ever received
+                # buffer starts at absolute sample = total_audio_samples - buffer_len
+                buf_abs_start = total_audio_samples - buffer_len
+                buf_start = max(0, window_start_sample - buf_abs_start)
+                buf_end = min(buffer_len, window_end_sample - buf_abs_start)
+
+                window_audio = audio[buf_start:buf_end]
+
+                # Left-pad if we don't have enough past context (early in stream)
+                actual_window_start = max(window_start_sample, buf_abs_start)
+                if actual_window_start > window_start_sample:
+                    pad_left = actual_window_start - window_start_sample
+                elif window_start_sample == 0 and buf_start == 0:
+                    # We wanted context before sample 0 — pad with zeros
+                    desired_window_len = window_end_sample - window_start_sample
+                    pad_left = desired_window_len - len(window_audio)
+                else:
+                    pad_left = 0
+
+                if pad_left > 0:
+                    window_audio = np.pad(window_audio, (pad_left, 0))
+
+                # Right-pad if we need more lookahead than available
+                desired_window_len = window_end_sample - window_start_sample
+                if len(window_audio) < desired_window_len:
+                    pad_right = desired_window_len - len(window_audio)
+                    window_audio = np.pad(window_audio, (0, pad_right))
+
+                # Run Wav2Vec2 on the window
+                all_features = self.feature_generator.generate_windowed(
+                    window_audio, self.blendshape_model.model.audio_feature_map
+                )
+                if all_features is None:
+                    continue
+
+                n_audio_features = all_features.shape[1]
+
+                # The first sample in the window corresponds to absolute sample window_start_sample
+                # Wav2Vec2 stride = 320 samples, so audio feature i ≈ window_start_sample + i*320
+                # Frame f maps to audio features at absolute positions [2f, 2f+1]
+                # In the window, frame f maps to feature index (f - window_start_frame) * 2
+                window_start_frame = window_start_sample // samples_per_frame
+
+                # For each frame in this chunk, build aligned memory and send
+                for fi in range(n_frames):
+                    frame_abs = frames_produced + fi
+                    decoder_len = min(frame_abs + 1, DECODER_WINDOW)
+
+                    # The decoder covers frames [frame_abs - decoder_len + 1, ..., frame_abs]
+                    decoder_start_frame = frame_abs - decoder_len + 1
+
+                    # Map to feature indices in the Wav2Vec2 output
+                    feat_start = max(0, (decoder_start_frame - window_start_frame) * 2)
+                    feat_end = min(n_audio_features, (frame_abs - window_start_frame + 1) * 2)
+
+                    memory = all_features[:, feat_start:feat_end, :]
+
+                    # Left-pad if memory is shorter than expected (edge case at start)
+                    expected_s = decoder_len * 2
+                    if memory.size(1) < expected_s:
+                        pad = torch.zeros(1, expected_s - memory.size(1),
+                                         memory.size(2), device=memory.device)
+                        memory = torch.cat([pad, memory], dim=1)
+
+                    self.feature_queue.put(memory)
+
+                frames_produced += n_frames
+                chunk_index += 1
+                if chunk_index <= len(RAMP_SCHEDULE):
+                    print(f"[Producer] Chunk {chunk_index-1}: produced {n_frames} frames "
+                          f"(total {frames_produced})")
+
+        except Exception as e:
+            print(f"[Producer] Error: {e}")
+            import traceback
+            traceback.print_exc()
+            self.feature_queue.put(None)
+
+    def _flush_remaining(self, frames_produced, total_audio_samples):
+        """Flush any remaining audio at end of stream (no lookahead available)."""
+        audio = self.audio_buffer.get_audio()
+        if len(audio) == 0:
+            return
+
+        total_possible_frames = total_audio_samples // SAMPLES_PER_FRAME
+        remaining = total_possible_frames - frames_produced
+        if remaining <= 0:
+            return
+
+        all_features = self.feature_generator.generate_windowed(
+            audio, self.blendshape_model.model.audio_feature_map
+        )
+        if all_features is None:
+            return
+
+        n_audio_features = all_features.shape[1]
+        # The buffer starts at absolute sample: total_audio_samples - len(audio)
+        buf_abs_start_frame = (total_audio_samples - len(audio)) // SAMPLES_PER_FRAME
+
+        for fi in range(remaining):
+            frame_abs = frames_produced + fi
+            decoder_len = min(frame_abs + 1, DECODER_WINDOW)
+            decoder_start_frame = frame_abs - decoder_len + 1
+
+            feat_start = max(0, (decoder_start_frame - buf_abs_start_frame) * 2)
+            feat_end = min(n_audio_features, (frame_abs - buf_abs_start_frame + 1) * 2)
+
+            memory = all_features[:, feat_start:feat_end, :]
+            expected_s = decoder_len * 2
+            if memory.size(1) < expected_s:
+                pad = torch.zeros(1, expected_s - memory.size(1),
+                                 memory.size(2), device=memory.device)
+                memory = torch.cat([pad, memory], dim=1)
+
+            self.feature_queue.put(memory)
+
+    def _inference_render_thread_legacy(self):
+        """Legacy fused inference + render: eliminates one queue hop and thread switch."""
         print("[InferenceRender] Starting...")
         try:
             while not self.stop_event.is_set():
@@ -623,6 +823,24 @@ class StreamingPipeline:
                     self.renderer.output_queue.put(None)
                     break
                 blendshapes = self.blendshape_model.predict_legacy(features)
+                self.renderer.render(blendshapes)
+        except Exception as e:
+            print(f"[InferenceRender] Error: {e}")
+            import traceback
+            traceback.print_exc()
+            self.renderer.output_queue.put(None)
+
+    def _inference_render_thread(self):
+        """Fused inference + render: receives pre-aligned memory, predicts, renders."""
+        print("[InferenceRender] Starting...")
+        try:
+            while not self.stop_event.is_set():
+                item = self.feature_queue.get()
+                if item is None:
+                    self.renderer.output_queue.put(None)
+                    break
+                # item is a memory tensor [1, S, feature_dim]
+                blendshapes = self.blendshape_model.predict_with_memory(item)
                 self.renderer.render(blendshapes)
         except Exception as e:
             print(f"[InferenceRender] Error: {e}")
@@ -731,7 +949,7 @@ def main_gradio():
 
     def init_pipeline(style_name):
         audio_source = LiveAudioSource(chunk_ms=40)
-        audio_buffer = AudioBuffer(chunk_ms=40, max_duration_ms=1000)
+        audio_buffer = AudioBuffer(chunk_ms=40, max_duration_ms=5000)
         feature_generator = FeatureGenerator(device="cuda" if torch.cuda.is_available() else "cpu")
         # feature_generator.audio_encoder = torch.compile(feature_generator.audio_encoder)
         style_fp = os.path.join(STYLE_DIR, style_name + ".npz")
@@ -817,7 +1035,7 @@ def main_gradio():
             return
 
         audio_source = FileAudioSource(audio_path, chunk_ms=40)
-        audio_buffer = AudioBuffer(chunk_ms=40, max_duration_ms=1000)
+        audio_buffer = AudioBuffer(chunk_ms=40, max_duration_ms=5000)
         feature_generator = FeatureGenerator(device="cuda" if torch.cuda.is_available() else "cpu")
         fps = 1000.0 / audio_source.chunk_ms
 
