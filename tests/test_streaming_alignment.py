@@ -68,14 +68,14 @@ def run_streaming(model, audio_path, style_path=None):
         audio_source, audio_buffer, feature_generator, bs_model, renderer,
     )
 
-    # Collect blendshapes by monkey-patching predict
+    # Collect blendshapes by monkey-patching predict_with_memory
     collected_bs = []
-    original_predict = bs_model.predict
-    def capturing_predict(features, debug=False):
-        result = original_predict(features, debug=debug)
+    original_predict = bs_model.predict_with_memory
+    def capturing_predict(memory):
+        result = original_predict(memory)
         collected_bs.append(result.cpu().numpy().reshape(-1))
         return result
-    bs_model.predict = capturing_predict
+    bs_model.predict_with_memory = capturing_predict
 
     # Run pipeline synchronously by draining threads
     pipeline.start_non_blocking()
