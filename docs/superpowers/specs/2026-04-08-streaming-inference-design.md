@@ -34,15 +34,28 @@ Maintain a rolling audio buffer. Run Wav2Vec2 on a fixed-size window each time a
 **Parameters:**
 - `LOOKAHEAD_MS = 400` — future audio for good Wav2Vec2 features
 - `CHUNK_MS = 400` — new audio accumulated before processing (10 frames at 25fps)
-- `CONTEXT_MS = 1600` — past audio context
-- Total window: 2400ms = 38,400 samples at 16kHz
-- Wav2Vec2 output: ~150 features at 2:1 ratio, of which 20 correspond to the 10 new frames
+- `CONTEXT_MS = 2000` — past audio context (must be >= decoder sliding window of 50 frames)
+- `DECODER_WINDOW = 50` — sliding context window for AR decoder (frames)
+- Total Wav2Vec2 window: 2800ms = 44,800 samples at 16kHz
+- Wav2Vec2 output: ~140 audio features, of which 20 correspond to the 10 new chunk frames
 
 ```
 Audio buffer:
-[===past 1600ms===|==chunk 400ms==|==lookahead 400ms==]
-                   ◄── features extracted for these 10 frames
+[====past 2000ms====|==chunk 400ms==|==lookahead 400ms==]
+                     ◄── features extracted for these 10 frames
+
+Wav2Vec2 output (140 audio features):
+[---past 100---|-chunk 20-|-look 20-]
+     ▲                         
+     └── decoder window (50 frames = 100 features) 
+         slides across this region
 ```
+
+**Audio-to-decoder alignment:**
+The existing `enc_dec_mask` maps tgt frame `i` to memory positions `[2i, 2i+1]`, assuming memory starts at the same absolute position as the tgt. To preserve this alignment in streaming:
+- After Wav2Vec2, **slice** the audio features to match the decoder's 50-frame window. If the decoder covers absolute frames `[f-49, ..., f]`, extract audio features `[2*(f-49)-window_audio_offset, ..., 2*f+1-window_audio_offset]` from the Wav2Vec2 output.
+- Pass this slice as `memory` to the decoder. The standard `enc_dec_mask(T=50, S=100)` then works unchanged.
+- This requires `CONTEXT_MS >= DECODER_WINDOW * 40ms = 2000ms` so that audio features exist for all frames in the decoder window.
 
 **First-packet ramp-up:**
 To reduce first-packet latency from ~880ms to ~320ms, the first chunks use smaller sizes and reduced lookahead:
@@ -69,7 +82,7 @@ Use a **sliding context window** of the last 50 blendshape frames (matching the 
    - `tgt`: `[1, 50, 1024]`
    - `memory`: audio features for the current window
    - `tgt_mask`: `biased_mask[:50, :50]`
-   - `memory_mask`: `enc_dec_mask` reindexed to window-relative positions (frame `i` in the 50-frame window attends to audio features at relative positions `[2i, 2i+1]` within the extracted window features, not absolute positions)
+   - `memory_mask`: standard `enc_dec_mask(T=50, S=100)` — works unchanged because the memory tensor is pre-sliced to align with the decoder window (see Section 1, Audio-to-decoder alignment)
    - `style`: precomputed `style_vec`
 5. Take last frame output -> `feat_map` -> `autoencoder.decode` -> 1 blendshape `[58]`
    - **First frame special case** (`absolute_frame == 0`): the autoencoder's decoder transformer cannot produce meaningful output from a single frame. Duplicate `feat_out` via `torch.cat([feat_out, feat_out], dim=1)`, decode, then take only `[:,0]`. This matches the existing `predict_no_quantizer` behavior.
@@ -151,10 +164,10 @@ Created on "Start" / mic activation. Destroyed on "Stop".
 
 | Stage | Time | Frequency |
 |-------|------|-----------|
-| Wav2Vec2 on 2.4s window | ~20ms | 2.5x/sec |
+| Wav2Vec2 on 2.8s window | ~25ms | 2.5x/sec |
 | AR decode (10 steps) | ~15ms | 2.5x/sec |
 | FLAME + render (10 frames) | ~30ms | 2.5x/sec |
-| **Total compute** | **~65ms** | **per 400ms of audio** |
+| **Total compute** | **~70ms** | **per 400ms of audio** |
 | GPU utilization | ~16% | |
 
 **Latency:**
