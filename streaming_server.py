@@ -317,3 +317,5 @@ async def websocket_endpoint(ws: WebSocket):
                 pass
         if session and "pipeline" in session:
             session["pipeline"].stop()
+        if session and "tmp_dir" in session:
+            shutil.rmtree(session["tmp_dir"], ignore_errors=True)
