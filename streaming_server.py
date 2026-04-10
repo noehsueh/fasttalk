@@ -319,3 +319,8 @@ async def websocket_endpoint(ws: WebSocket):
             session["pipeline"].stop()
         if session and "tmp_dir" in session:
             shutil.rmtree(session["tmp_dir"], ignore_errors=True)
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
