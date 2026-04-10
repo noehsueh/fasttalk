@@ -157,6 +157,57 @@ async def _send_loop(ws: WebSocket, image_queue: queue.Queue, stop_event: asynci
     await ws.send_text(json.dumps({"type": "status", "msg": "stream_ended"}))
 
 
+async def _send_loop_with_save(
+    ws: WebSocket,
+    image_queue: queue.Queue,
+    stop_event: asyncio.Event,
+    frame_dir: str,
+    audio_path: str,
+    filename_base: str,
+):
+    """Send loop that also saves frames to disk for MP4 assembly."""
+    loop = asyncio.get_event_loop()
+    frame_count = 0
+    try:
+        while not stop_event.is_set():
+            try:
+                img = await loop.run_in_executor(None, image_queue.get, True, 0.5)
+            except queue.Empty:
+                continue
+            if img is None:
+                break
+            # Save frame
+            save_frame_png(img, os.path.join(frame_dir, f"{frame_count:06d}.png"))
+            frame_count += 1
+            # Send JPEG
+            jpeg_bytes = encode_jpeg(img)
+            try:
+                await ws.send_bytes(jpeg_bytes)
+            except Exception:
+                break
+
+        await ws.send_text(json.dumps({"type": "status", "msg": "stream_ended"}))
+
+        # Assemble MP4
+        if frame_count > 0:
+            base_name = os.path.splitext(filename_base)[0]
+            out_path = os.path.join(STREAM_OUT_DIR, f"{base_name}_stream.mp4")
+            try:
+                await loop.run_in_executor(
+                    None, build_video_from_frames, frame_dir, audio_path, FPS, out_path,
+                )
+                await ws.send_text(json.dumps({
+                    "type": "video_ready",
+                    "url": f"/videos/{os.path.basename(out_path)}",
+                }))
+            except Exception as e:
+                await ws.send_text(json.dumps({
+                    "type": "error", "msg": f"Video assembly failed: {e}",
+                }))
+    finally:
+        shutil.rmtree(frame_dir, ignore_errors=True)
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
     await ws.accept()
@@ -173,14 +224,44 @@ async def websocket_endpoint(ws: WebSocket):
             if message["type"] == "websocket.disconnect":
                 break
 
-            # Binary message = audio chunk
+            # Binary message
             if "bytes" in message and message["bytes"]:
                 raw = message["bytes"]
+
+                # File mode: receiving file bytes
+                if (session and session.get("mode") == "file"
+                        and session.get("awaiting_file_bytes")):
+                    session["awaiting_file_bytes"] = False
+                    # Save to temp file
+                    tmp_dir = tempfile.mkdtemp(prefix="fasttalk_upload_")
+                    tmp_audio = os.path.join(tmp_dir, session.get("filename", "upload.wav"))
+                    with open(tmp_audio, "wb") as f:
+                        f.write(raw)
+
+                    # Create file pipeline and run it
+                    file_session = create_file_pipeline(session["style"], tmp_audio)
+                    session.update(file_session)
+                    session["tmp_dir"] = tmp_dir
+                    session["tmp_audio"] = tmp_audio
+                    session["pipeline"].start_non_blocking()
+
+                    # Start send loop with frame saving for MP4 assembly
+                    frame_dir = tempfile.mkdtemp(prefix="fasttalk_frames_")
+                    session["frame_dir"] = frame_dir
+
+                    send_task = asyncio.create_task(
+                        _send_loop_with_save(
+                            ws, session["image_queue"], stop_event,
+                            frame_dir, tmp_audio, session.get("filename", "output"),
+                        )
+                    )
+                    continue
+
+                # Mic mode: audio chunk
                 if session and session.get("mode") == "mic":
                     sr = struct.unpack("<I", raw[:4])[0]
                     samples = np.frombuffer(raw[4:], dtype=np.float32)
-                    audio_source = session["audio_source"]
-                    audio_source.push_chunk(samples, sr)
+                    session["audio_source"].push_chunk(samples, sr)
                 continue
 
             # Text message = JSON control
