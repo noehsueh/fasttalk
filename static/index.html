@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>fasTTalk Live</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: system-ui, sans-serif; background: #1a1a2e; color: #eee; padding: 20px; }
+  h1 { margin-bottom: 16px; }
+  .controls { margin-bottom: 16px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  select, button, input[type="file"] {
+    padding: 8px 14px; border-radius: 6px; border: 1px solid #444;
+    background: #2a2a4a; color: #eee; font-size: 14px; cursor: pointer;
+  }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  button.active { background: #e74c3c; border-color: #e74c3c; }
+  .tabs { display: flex; gap: 0; margin-bottom: 12px; }
+  .tab { padding: 8px 20px; cursor: pointer; background: #2a2a4a; border: 1px solid #444; }
+  .tab.active { background: #3a3a6a; border-bottom-color: #3a3a6a; }
+  .tab-content { display: none; }
+  .tab-content.active { display: block; }
+  .panel { display: flex; gap: 20px; flex-wrap: wrap; }
+  .panel-left { min-width: 250px; }
+  .panel-right { flex: 1; min-width: 300px; }
+  canvas { background: #000; border-radius: 8px; max-width: 100%; }
+  label { display: flex; align-items: center; gap: 6px; font-size: 14px; margin-top: 8px; }
+  #status { margin-top: 12px; font-size: 13px; color: #aaa; }
+  #download-section { margin-top: 12px; display: none; }
+  #download-section a { color: #5dade2; }
+</style>
+</head>
+<body>
+
+<h1>fasTTalk Live</h1>
+
+<div class="controls">
+  <label>Style:
+    <select id="style-select"><option>Loading...</option></select>
+  </label>
+</div>
+
+<div class="tabs">
+  <div class="tab active" data-tab="mic">Microphone</div>
+  <div class="tab" data-tab="file">File</div>
+</div>
+
+<div id="tab-mic" class="tab-content active">
+  <div class="panel">
+    <div class="panel-left">
+      <button id="mic-btn" disabled>Start Recording</button>
+    </div>
+  </div>
+</div>
+
+<div id="tab-file" class="tab-content">
+  <div class="panel">
+    <div class="panel-left">
+      <input type="file" id="file-input" accept="audio/*">
+      <button id="file-stream-btn" disabled>Stream File</button>
+      <label><input type="checkbox" id="rt-pacing" checked> Real-time pacing</label>
+    </div>
+  </div>
+</div>
+
+<div class="panel-right">
+  <canvas id="canvas" width="512" height="512"></canvas>
+</div>
+
+<div id="status">Connecting...</div>
+<div id="download-section">
+  <a id="download-link" href="#" target="_blank">Download MP4</a>
+</div>
+
+<script>
+// ── State ──────────────────────────────────────────────────────
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+const styleSelect = document.getElementById('style-select');
+const micBtn = document.getElementById('mic-btn');
+const fileInput = document.getElementById('file-input');
+const fileStreamBtn = document.getElementById('file-stream-btn');
+const downloadSection = document.getElementById('download-section');
+const downloadLink = document.getElementById('download-link');
+
+let ws = null;
+let micStream = null;
+let audioContext = null;
+let workletNode = null;
+let recording = false;
+
+function setStatus(msg) { statusEl.textContent = msg; }
+
+// ── Tabs ───────────────────────────────────────────────────────
+document.querySelectorAll('.tab').forEach(tab => {
+  tab.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+    document.querySelectorAll('.tab-content').forEach(t => t.classList.remove('active'));
+    tab.classList.add('active');
+    document.getElementById('tab-' + tab.dataset.tab).classList.add('active');
+  });
+});
+
+// ── WebSocket ──────────────────────────────────────────────────
+function connect() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  ws = new WebSocket(`${proto}//${location.host}/ws`);
+  ws.binaryType = 'arraybuffer';
+
+  ws.onopen = () => {
+    setStatus('Connected');
+    micBtn.disabled = false;
+    fileStreamBtn.disabled = false;
+  };
+
+  ws.onclose = () => {
+    setStatus('Disconnected');
+    micBtn.disabled = true;
+    fileStreamBtn.disabled = true;
+    setTimeout(connect, 2000);
+  };
+
+  ws.onmessage = async (event) => {
+    if (event.data instanceof ArrayBuffer) {
+      // Binary = JPEG frame
+      const blob = new Blob([event.data], { type: 'image/jpeg' });
+      const bitmap = await createImageBitmap(blob);
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      ctx.drawImage(bitmap, 0, 0);
+      bitmap.close();
+    } else {
+      // Text = JSON control message
+      const msg = JSON.parse(event.data);
+      if (msg.type === 'styles') {
+        styleSelect.innerHTML = '';
+        msg.list.forEach(s => {
+          const opt = document.createElement('option');
+          opt.value = s; opt.textContent = s;
+          styleSelect.appendChild(opt);
+        });
+      } else if (msg.type === 'status') {
+        setStatus(msg.msg);
+      } else if (msg.type === 'video_ready') {
+        downloadSection.style.display = 'block';
+        downloadLink.href = msg.url;
+        setStatus('Video ready');
+      } else if (msg.type === 'error') {
+        setStatus('Error: ' + msg.msg);
+      }
+    }
+  };
+}
+
+// ── Mic Mode ───────────────────────────────────────────────────
+micBtn.addEventListener('click', async () => {
+  if (!recording) {
+    recording = true;
+    micBtn.textContent = 'Stop Recording';
+    micBtn.classList.add('active');
+    downloadSection.style.display = 'none';
+
+    ws.send(JSON.stringify({
+      type: 'init',
+      style: styleSelect.value,
+      mode: 'mic',
+    }));
+
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    audioContext = new AudioContext();
+    const source = audioContext.createMediaStreamSource(micStream);
+
+    // AudioWorklet for chunked capture
+    await audioContext.audioWorklet.addModule('/static/audio-processor.js');
+    workletNode = new AudioWorkletNode(audioContext, 'audio-chunk-processor');
+    workletNode.port.onmessage = (e) => {
+      if (!recording || ws.readyState !== WebSocket.OPEN) return;
+      const float32 = e.data;
+      // Prepend 4-byte sample rate header
+      const header = new Uint8Array(4);
+      new DataView(header.buffer).setUint32(0, audioContext.sampleRate, true);
+      const payload = new Uint8Array(header.length + float32.byteLength);
+      payload.set(header, 0);
+      payload.set(new Uint8Array(float32.buffer), 4);
+      ws.send(payload.buffer);
+    };
+    source.connect(workletNode);
+    workletNode.connect(audioContext.destination);
+
+  } else {
+    recording = false;
+    micBtn.textContent = 'Start Recording';
+    micBtn.classList.remove('active');
+
+    if (workletNode) { workletNode.disconnect(); workletNode = null; }
+    if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+    if (audioContext) { audioContext.close(); audioContext = null; }
+
+    ws.send(JSON.stringify({ type: 'stop' }));
+  }
+});
+
+// ── File Mode ──────────────────────────────────────────────────
+fileStreamBtn.addEventListener('click', async () => {
+  const file = fileInput.files[0];
+  if (!file) { setStatus('Select a file first'); return; }
+
+  fileStreamBtn.disabled = true;
+  downloadSection.style.display = 'none';
+
+  ws.send(JSON.stringify({
+    type: 'init',
+    style: styleSelect.value,
+    mode: 'file',
+  }));
+
+  // Wait briefly for server to be ready (awaiting_file status)
+  await new Promise(r => setTimeout(r, 100));
+
+  ws.send(JSON.stringify({ type: 'file', filename: file.name }));
+
+  const arrayBuf = await file.arrayBuffer();
+  ws.send(arrayBuf);
+
+  setStatus('Streaming file...');
+  fileStreamBtn.disabled = false;
+});
+
+// ── Init ───────────────────────────────────────────────────────
+connect();
+</script>
+</body>
+</html>
