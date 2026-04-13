@@ -82,7 +82,7 @@ TRAIN:
   evaluate: True  # evaluate on validation set, extra gpu memory needed and small batch_size_val is recommend
   eval_freq: 5
   freeze_audio_encoder: False # True
-  l2sp_weight: 1.0e-4 # 1.0e-5 #  
+  l2sp_weight: 1.0e-4 #this one works # 1.0e-5 # 
   l2sp_exclude: []
   kd_weight: 0.0
   blendshape_delta_weight: 1.0e-1
