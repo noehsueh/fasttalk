@@ -865,6 +865,15 @@ class StreamingPipeline:
                 self.audio_source.stop()
             except Exception:
                 pass
+        # Unblock waiting workers so join() can complete on fast restarts.
+        try:
+            self.feature_queue.put_nowait(None)
+        except Exception:
+            pass
+        try:
+            self.renderer.output_queue.put_nowait(None)
+        except Exception:
+            pass
         for t in self.threads:
             t.join()
 

@@ -24,10 +24,12 @@
   .panel-left { min-width: 250px; }
   .panel-right { flex: 1; min-width: 300px; }
   canvas { background: #000; border-radius: 8px; max-width: 100%; }
+  audio { width: 100%; max-width: 420px; }
   label { display: flex; align-items: center; gap: 6px; font-size: 14px; margin-top: 8px; }
   #status { margin-top: 12px; font-size: 13px; color: #aaa; }
   #download-section { margin-top: 12px; display: none; }
   #download-section a { color: #5dade2; }
+  #audio-section { margin-top: 12px; display: none; }
 </style>
 </head>
 <body>
@@ -68,6 +70,9 @@
 </div>
 
 <div id="status">Connecting...</div>
+<div id="audio-section">
+  <audio id="file-audio" controls></audio>
+</div>
 <div id="download-section">
   <a id="download-link" href="#" target="_blank">Download MP4</a>
 </div>
@@ -81,6 +86,9 @@ const styleSelect = document.getElementById('style-select');
 const micBtn = document.getElementById('mic-btn');
 const fileInput = document.getElementById('file-input');
 const fileStreamBtn = document.getElementById('file-stream-btn');
+const rtPacingCheckbox = document.getElementById('rt-pacing');
+const audioSection = document.getElementById('audio-section');
+const fileAudio = document.getElementById('file-audio');
 const downloadSection = document.getElementById('download-section');
 const downloadLink = document.getElementById('download-link');
 
@@ -89,8 +97,134 @@ let micStream = null;
 let audioContext = null;
 let workletNode = null;
 let recording = false;
+let currentFileAudioUrl = null;
+const FILE_FPS = 25;
+let activeMode = null;
+let fileFrames = [];
+let nextFileFrameIndex = 0;
+let renderedFileFrameIndex = -1;
+let fileRenderRaf = null;
+let fileStreamEnded = false;
+let fileAudioStarted = false;
+let fileAudioStartPending = false;
+let isPrimingFileAudio = false;
+let currentFileRunId = 0;
+let fileAcceptingFrames = false;
 
 function setStatus(msg) { statusEl.textContent = msg; }
+
+function drawBitmap(bitmap) {
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  ctx.drawImage(bitmap, 0, 0);
+  bitmap.close();
+}
+
+function clearBufferedFileFrames() {
+  for (const frame of fileFrames) {
+    frame.bitmap.close();
+  }
+  fileFrames = [];
+}
+
+function resetFileSyncState() {
+  clearBufferedFileFrames();
+  nextFileFrameIndex = 0;
+  renderedFileFrameIndex = -1;
+  fileStreamEnded = false;
+  fileAudioStarted = false;
+  fileAudioStartPending = false;
+  isPrimingFileAudio = false;
+  fileAcceptingFrames = false;
+  if (fileRenderRaf !== null) {
+    cancelAnimationFrame(fileRenderRaf);
+    fileRenderRaf = null;
+  }
+}
+
+function tryStartFileAudio() {
+  if (isPrimingFileAudio || fileAudioStarted || fileAudioStartPending || !currentFileAudioUrl) return;
+  fileAudioStartPending = true;
+  const p = fileAudio.play();
+  if (p) {
+    p.then(() => {
+      fileAudioStarted = true;
+      fileAudioStartPending = false;
+    }).catch(() => {
+      fileAudioStartPending = false;
+      setStatus('Streaming file... click play on audio control if needed.');
+    });
+  } else {
+    fileAudioStarted = true;
+    fileAudioStartPending = false;
+  }
+}
+
+function renderFileFramesSynced() {
+  fileRenderRaf = null;
+  if (activeMode !== 'file') return;
+
+  if (!fileAudioStarted) {
+    tryStartFileAudio();
+  }
+
+  if (fileAudioStarted) {
+    const targetFrame = Math.floor(fileAudio.currentTime * FILE_FPS);
+
+    while (fileFrames.length > 0) {
+      const frame = fileFrames[0];
+      if (frame.index > targetFrame) break;
+      fileFrames.shift();
+      if (frame.index > renderedFileFrameIndex) {
+        drawBitmap(frame.bitmap);
+        renderedFileFrameIndex = frame.index;
+      } else {
+        frame.bitmap.close();
+      }
+    }
+
+    // Keep queue bounded if rendering falls behind.
+    while (fileFrames.length > 0 && fileFrames[0].index < targetFrame - 2) {
+      fileFrames[0].bitmap.close();
+      fileFrames.shift();
+    }
+  }
+
+  const shouldContinue =
+    activeMode === 'file' &&
+    (!fileStreamEnded || fileFrames.length > 0 || (fileAudioStarted && !fileAudio.ended));
+  if (shouldContinue) {
+    fileRenderRaf = requestAnimationFrame(renderFileFramesSynced);
+  }
+}
+
+function scheduleFileRenderLoop() {
+  if (fileRenderRaf === null) {
+    fileRenderRaf = requestAnimationFrame(renderFileFramesSynced);
+  }
+}
+
+function resetFileAudio() {
+  fileAudio.pause();
+  fileAudio.removeAttribute('src');
+  fileAudio.load();
+  if (currentFileAudioUrl) {
+    URL.revokeObjectURL(currentFileAudioUrl);
+    currentFileAudioUrl = null;
+  }
+  fileAudioStarted = false;
+  fileAudioStartPending = false;
+  isPrimingFileAudio = false;
+  fileAudio.muted = false;
+}
+
+fileAudio.addEventListener('play', () => {
+  if (activeMode === 'file' && !isPrimingFileAudio) {
+    fileAudioStarted = true;
+    fileAudioStartPending = false;
+    scheduleFileRenderLoop();
+  }
+});
 
 // ── Tabs ───────────────────────────────────────────────────────
 document.querySelectorAll('.tab').forEach(tab => {
@@ -118,6 +252,10 @@ function connect() {
     setStatus('Disconnected');
     micBtn.disabled = true;
     fileStreamBtn.disabled = true;
+    resetFileSyncState();
+    resetFileAudio();
+    activeMode = null;
+    audioSection.style.display = 'none';
     setTimeout(connect, 2000);
   };
 
@@ -126,13 +264,26 @@ function connect() {
       // Binary = JPEG frame
       const blob = new Blob([event.data], { type: 'image/jpeg' });
       const bitmap = await createImageBitmap(blob);
-      canvas.width = bitmap.width;
-      canvas.height = bitmap.height;
-      ctx.drawImage(bitmap, 0, 0);
-      bitmap.close();
+      if (activeMode === 'file') {
+        if (!fileAcceptingFrames) {
+          bitmap.close();
+          return;
+        }
+        fileFrames.push({ index: nextFileFrameIndex++, bitmap });
+        scheduleFileRenderLoop();
+      } else {
+        drawBitmap(bitmap);
+      }
     } else {
       // Text = JSON control message
       const msg = JSON.parse(event.data);
+      if (
+        activeMode === 'file' &&
+        msg.run_id !== undefined &&
+        String(msg.run_id) !== String(currentFileRunId)
+      ) {
+        return;
+      }
       if (msg.type === 'styles') {
         styleSelect.innerHTML = '';
         msg.list.forEach(s => {
@@ -141,6 +292,13 @@ function connect() {
           styleSelect.appendChild(opt);
         });
       } else if (msg.type === 'status') {
+        if (activeMode === 'file' && msg.msg === 'awaiting_file') {
+          fileAcceptingFrames = true;
+        }
+        if (activeMode === 'file' && msg.msg === 'stream_ended') {
+          fileStreamEnded = true;
+          scheduleFileRenderLoop();
+        }
         setStatus(msg.msg);
       } else if (msg.type === 'video_ready') {
         downloadSection.style.display = 'block';
@@ -156,6 +314,10 @@ function connect() {
 // ── Mic Mode ───────────────────────────────────────────────────
 micBtn.addEventListener('click', async () => {
   if (!recording) {
+    activeMode = 'mic';
+    resetFileSyncState();
+    resetFileAudio();
+    audioSection.style.display = 'none';
     recording = true;
     micBtn.textContent = 'Stop Recording';
     micBtn.classList.add('active');
@@ -206,19 +368,53 @@ fileStreamBtn.addEventListener('click', async () => {
   const file = fileInput.files[0];
   if (!file) { setStatus('Select a file first'); return; }
 
+  currentFileRunId += 1;
+  const runId = String(currentFileRunId);
+  activeMode = 'file';
+  resetFileSyncState();
   fileStreamBtn.disabled = true;
   downloadSection.style.display = 'none';
+  audioSection.style.display = 'block';
+
+  // Prepare uploaded audio locally; playback starts when first frame arrives.
+  resetFileAudio();
+  currentFileAudioUrl = URL.createObjectURL(file);
+  fileAudio.src = currentFileAudioUrl;
+  fileAudio.currentTime = 0;
+
+  // Prime media playback permission on user gesture.
+  isPrimingFileAudio = true;
+  fileAudio.muted = true;
+  const primePlay = fileAudio.play();
+  if (primePlay) {
+    primePlay.then(() => {
+      if (isPrimingFileAudio && !fileAudioStarted && nextFileFrameIndex === 0) {
+        fileAudio.pause();
+        fileAudio.currentTime = 0;
+      }
+      fileAudio.muted = false;
+      isPrimingFileAudio = false;
+    }).catch(() => {
+      fileAudio.muted = false;
+      isPrimingFileAudio = false;
+    });
+  } else {
+    fileAudio.muted = false;
+    isPrimingFileAudio = false;
+  }
 
   ws.send(JSON.stringify({
     type: 'init',
     style: styleSelect.value,
     mode: 'file',
+    realtime_pacing: rtPacingCheckbox.checked,
+    run_id: runId,
   }));
 
   // Wait briefly for server to be ready (awaiting_file status)
   await new Promise(r => setTimeout(r, 100));
 
-  ws.send(JSON.stringify({ type: 'file', filename: file.name }));
+  ws.send(JSON.stringify({ type: 'file', filename: file.name, run_id: runId }));
 
   const arrayBuf = await file.arrayBuffer();
   ws.send(arrayBuf);

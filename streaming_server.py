@@ -23,6 +23,7 @@ import asyncio
 import tempfile
 import shutil
 import time
+from typing import Optional
 
 import numpy as np
 import torch
@@ -164,10 +165,14 @@ async def _send_loop_with_save(
     frame_dir: str,
     audio_path: str,
     filename_base: str,
+    realtime_pacing: bool = True,
+    run_id: Optional[str] = None,
 ):
     """Send loop that also saves frames to disk for MP4 assembly."""
     loop = asyncio.get_event_loop()
     frame_count = 0
+    frame_interval = 1.0 / FPS
+    next_send_ts = time.perf_counter()
     try:
         while not stop_event.is_set():
             try:
@@ -179,6 +184,12 @@ async def _send_loop_with_save(
             # Save frame
             save_frame_png(img, os.path.join(frame_dir, f"{frame_count:06d}.png"))
             frame_count += 1
+            # Optional real-time pacing at target FPS (same behavior as Gradio file mode)
+            if realtime_pacing:
+                now = time.perf_counter()
+                if now < next_send_ts:
+                    await asyncio.sleep(next_send_ts - now)
+                next_send_ts = max(next_send_ts + frame_interval, time.perf_counter())
             # Send JPEG
             jpeg_bytes = encode_jpeg(img)
             try:
@@ -186,7 +197,10 @@ async def _send_loop_with_save(
             except Exception:
                 break
 
-        await ws.send_text(json.dumps({"type": "status", "msg": "stream_ended"}))
+        status_msg = {"type": "status", "msg": "stream_ended"}
+        if run_id is not None:
+            status_msg["run_id"] = run_id
+        await ws.send_text(json.dumps(status_msg))
 
         # Assemble MP4
         if frame_count > 0:
@@ -196,16 +210,43 @@ async def _send_loop_with_save(
                 await loop.run_in_executor(
                     None, build_video_from_frames, frame_dir, audio_path, FPS, out_path,
                 )
-                await ws.send_text(json.dumps({
+                ready_msg = {
                     "type": "video_ready",
                     "url": f"/videos/{os.path.basename(out_path)}",
-                }))
+                }
+                if run_id is not None:
+                    ready_msg["run_id"] = run_id
+                await ws.send_text(json.dumps(ready_msg))
             except Exception as e:
-                await ws.send_text(json.dumps({
-                    "type": "error", "msg": f"Video assembly failed: {e}",
-                }))
+                err_msg = {"type": "error", "msg": f"Video assembly failed: {e}"}
+                if run_id is not None:
+                    err_msg["run_id"] = run_id
+                await ws.send_text(json.dumps(err_msg))
     finally:
         shutil.rmtree(frame_dir, ignore_errors=True)
+
+
+async def _close_current_session(session, send_task, stop_event: asyncio.Event):
+    """Cancel active tasks and stop pipeline resources for one websocket session."""
+    stop_event.set()
+
+    if send_task:
+        send_task.cancel()
+        try:
+            await send_task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+
+    if session and "pipeline" in session:
+        try:
+            session["pipeline"].stop()
+        except Exception:
+            pass
+
+    if session and "tmp_dir" in session:
+        shutil.rmtree(session["tmp_dir"], ignore_errors=True)
 
 
 @app.websocket("/ws")
@@ -252,7 +293,11 @@ async def websocket_endpoint(ws: WebSocket):
                     send_task = asyncio.create_task(
                         _send_loop_with_save(
                             ws, session["image_queue"], stop_event,
-                            frame_dir, tmp_audio, session.get("filename", "output"),
+                            frame_dir,
+                            tmp_audio,
+                            session.get("filename", "output"),
+                            bool(session.get("realtime_pacing", True)),
+                            session.get("run_id"),
                         )
                     )
                     continue
@@ -272,10 +317,9 @@ async def websocket_endpoint(ws: WebSocket):
                 if msg_type == "init":
                     # Clean up any existing session
                     if session:
-                        session["pipeline"].stop()
-                        if send_task:
-                            stop_event.set()
-                            await send_task
+                        await _close_current_session(session, send_task, stop_event)
+                        session = None
+                        send_task = None
                         stop_event = asyncio.Event()
 
                     style = msg["style"]
@@ -293,12 +337,22 @@ async def websocket_endpoint(ws: WebSocket):
                         }))
 
                     elif mode == "file":
-                        session = {"mode": "file", "style": style}
-                        await ws.send_text(json.dumps({
-                            "type": "status", "msg": "awaiting_file",
-                        }))
+                        session = {
+                            "mode": "file",
+                            "style": style,
+                            "realtime_pacing": bool(msg.get("realtime_pacing", True)),
+                            "run_id": msg.get("run_id"),
+                        }
+                        awaiting_msg = {"type": "status", "msg": "awaiting_file"}
+                        if session["run_id"] is not None:
+                            awaiting_msg["run_id"] = session["run_id"]
+                        await ws.send_text(json.dumps(awaiting_msg))
 
                 elif msg_type == "file" and session and session.get("mode") == "file":
+                    incoming_run_id = msg.get("run_id")
+                    if (incoming_run_id is not None and session.get("run_id") is not None
+                            and incoming_run_id != session.get("run_id")):
+                        continue
                     session["filename"] = msg.get("filename", "upload.wav")
                     session["awaiting_file_bytes"] = True
 
@@ -308,17 +362,7 @@ async def websocket_endpoint(ws: WebSocket):
     except WebSocketDisconnect:
         pass
     finally:
-        stop_event.set()
-        if send_task:
-            send_task.cancel()
-            try:
-                await send_task
-            except asyncio.CancelledError:
-                pass
-        if session and "pipeline" in session:
-            session["pipeline"].stop()
-        if session and "tmp_dir" in session:
-            shutil.rmtree(session["tmp_dir"], ignore_errors=True)
+        await _close_current_session(session, send_task, stop_event)
 
 
 if __name__ == "__main__":
